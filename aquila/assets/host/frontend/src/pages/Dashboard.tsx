@@ -81,6 +81,8 @@ import { useToast } from "../components/ToastProvider";
 
 const DTYPE_OPTIONS = ["", "auto", "bfloat16", "float16", "float32"];
 const QUANTIZATION_OPTIONS = ["", "awq", "gptq", "fp8", "bitsandbytes"];
+// Matches the node agent's _CHAT_TEMPLATE_MAX_BYTES.
+const CHAT_TEMPLATE_MAX_BYTES = 128 * 1024;
 
 const DURATION_OPTIONS: { value: string; label: string }[] = [
   { value: "3600", label: "1 hour" },
@@ -156,6 +158,10 @@ export function Dashboard() {
   const [maxNumSeqs, setMaxNumSeqs] = useState("");
   const [enforceEager, setEnforceEager] = useState(false);
   const [trustRemoteCode, setTrustRemoteCode] = useState(false);
+  // Jinja text for --chat-template; the node writes it to a file at launch.
+  const [chatTemplate, setChatTemplate] = useState("");
+  const [chatTemplateError, setChatTemplateError] = useState("");
+  const chatTemplateInputRef = useRef<HTMLInputElement>(null);
   const [maxFailedRestarts, setMaxFailedRestarts] = useState("");
   const [skipResourceCheck, setSkipResourceCheck] = useState(false);
   // Warm cache: confirm dialog gate + what we told the agent to offload (so the
@@ -362,6 +368,8 @@ export function Dashboard() {
     setMaxNumSeqs("");
     setEnforceEager(false);
     setTrustRemoteCode(false);
+    setChatTemplate("");
+    setChatTemplateError("");
     setMaxFailedRestarts(
       defaults?.default_max_failed_restarts != null
         ? String(defaults.default_max_failed_restarts)
@@ -814,6 +822,12 @@ export function Dashboard() {
       "--network", "host",
       "-v", "~/.cache/huggingface:/root/.cache/huggingface"
     );
+    const chatTemplateText = deployment.engine_args?.chat_template;
+    const hasChatTemplate = typeof chatTemplateText === "string" && chatTemplateText !== "";
+    if (hasChatTemplate) {
+      lines.push("# chat template: save engine_args.chat_template as ./chat_template.jinja");
+      runParts.push("-v", "./chat_template.jinja:/chat-templates/chat_template.jinja:ro");
+    }
     if (deployment.env_vars && deployment.env_vars.length > 0) {
       for (const pair of deployment.env_vars) {
         if (!pair.key) {
@@ -837,6 +851,7 @@ export function Dashboard() {
     }
     if (deployment.engine_args) {
       for (const [key, value] of Object.entries(deployment.engine_args)) {
+        if (key === "chat_template") continue;
         const flag = `--${key.replace(/_/g, "-")}`;
         if (value === true) {
           vllmArgs.push(flag);
@@ -844,6 +859,9 @@ export function Dashboard() {
           vllmArgs.push(flag, String(value));
         }
       }
+    }
+    if (hasChatTemplate) {
+      vllmArgs.push("--chat-template", "/chat-templates/chat_template.jinja");
     }
     if (deployment.extra_args && deployment.extra_args.length > 0) {
       vllmArgs.push(...deployment.extra_args);
@@ -880,8 +898,9 @@ export function Dashboard() {
     if (Number.isFinite(maxSeqs) && maxSeqs > 0) args.max_num_seqs = maxSeqs;
     if (enforceEager) args.enforce_eager = true;
     if (trustRemoteCode) args.trust_remote_code = true;
+    if (chatTemplate.trim()) args.chat_template = chatTemplate;
     return args;
-  }, [maxModelLen, revision, seed, dtype, quantization, servedModelName, maxNumSeqs, enforceEager, trustRemoteCode]);
+  }, [maxModelLen, revision, seed, dtype, quantization, servedModelName, maxNumSeqs, enforceEager, trustRemoteCode, chatTemplate]);
 
   const parsedMaxFailedRestarts = useMemo(() => {
     const value = parseInt(maxFailedRestarts, 10);
@@ -905,6 +924,27 @@ export function Dashboard() {
     (parsedMaxFailedRestarts != null ? 1 : 0) +
     (skipResourceCheck ? 1 : 0);
   const runtimeSummary = vllmVersion.trim() ? `v${vllmVersion.trim()}` : "latest";
+
+  // Read a local .jinja file into the chat-template field (nothing is uploaded
+  // until deploy; the text travels in engine_args like the other options).
+  const handleChatTemplateFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setChatTemplateError("");
+    try {
+      if (file.size > CHAT_TEMPLATE_MAX_BYTES) {
+        setChatTemplateError(`${file.name} is larger than 128 KB.`);
+        return;
+      }
+      setChatTemplate(await file.text());
+    } catch (err) {
+      setChatTemplateError(err instanceof Error ? err.message : "Could not read file");
+    } finally {
+      if (chatTemplateInputRef.current) {
+        chatTemplateInputRef.current.value = "";
+      }
+    }
+  };
 
   const handlePackageUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -1039,6 +1079,10 @@ export function Dashboard() {
     setMaxNumSeqs(engineArgsValue.max_num_seqs != null ? String(engineArgsValue.max_num_seqs) : "");
     setEnforceEager(engineArgsValue.enforce_eager === true);
     setTrustRemoteCode(engineArgsValue.trust_remote_code === true);
+    setChatTemplate(
+      typeof engineArgsValue.chat_template === "string" ? engineArgsValue.chat_template : ""
+    );
+    setChatTemplateError("");
     const loadedPackages = Array.isArray(payload.extra_packages) ? payload.extra_packages.join("\n") : "";
     setExtraPackagesText(loadedPackages);
     // Accordion summaries surface the loaded values via their live counts.
@@ -1706,6 +1750,50 @@ export function Dashboard() {
                           }
                           label="Trust remote code"
                         />
+                      </Stack>
+                      <TextField
+                        fullWidth
+                        multiline
+                        minRows={2}
+                        maxRows={8}
+                        label="Chat template"
+                        placeholder="Jinja template for --chat-template"
+                        value={chatTemplate}
+                        onChange={(event) => {
+                          setChatTemplate(event.target.value);
+                          setChatTemplateError("");
+                        }}
+                        error={chatTemplateError !== ""}
+                        helperText={
+                          chatTemplateError ||
+                          "For models without a chat template in their tokenizer config. Written to a file on the node and passed as --chat-template."
+                        }
+                        slotProps={{ htmlInput: { spellCheck: false, style: { fontFamily: "monospace" } } }}
+                      />
+                      <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+                        <input
+                          ref={chatTemplateInputRef}
+                          type="file"
+                          accept=".jinja,.j2,.jinja2,.txt"
+                          style={{ display: "none" }}
+                          onChange={handleChatTemplateFile}
+                        />
+                        <AppButton
+                          type="button"
+                          className="app-button--small"
+                          onClick={() => chatTemplateInputRef.current?.click()}
+                        >
+                          Load file
+                        </AppButton>
+                        {chatTemplate && (
+                          <AppButton
+                            type="button"
+                            className="app-button--small"
+                            onClick={() => setChatTemplate("")}
+                          >
+                            Clear
+                          </AppButton>
+                        )}
                       </Stack>
                       <Stack direction={{ xs: "column", sm: "row" }} spacing={2} sx={{ alignItems: { xs: "stretch", sm: "center" } }}>
                         <TextField

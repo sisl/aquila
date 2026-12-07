@@ -1326,6 +1326,77 @@ class TestStartProvisionalStatus:
             assert resp.json()["offloaded"] == offloaded
 
 
+class TestStartChatTemplate:
+    @pytest.mark.anyio
+    async def test_template_written_mounted_and_flag_passed(self, logs_dir, tmp_path):
+        templates = tmp_path / ".chat-templates"
+        template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        container = mock.MagicMock()
+        container.id = "cid"
+        with mock.patch.object(client_main, "_CHAT_TEMPLATES_DIR", templates), \
+            mock.patch.object(client_main, "_available_runtimes", return_value=["docker"]), \
+            mock.patch.object(client_main, "_ensure_image", side_effect=lambda ref, *a, **k: ref), \
+            mock.patch.object(client_main, "_run_container", return_value=container) as run, \
+            mock.patch.object(client_main, "_image_digest", return_value="sha256:d"), \
+            mock.patch.object(client_main, "_stream_container_logs", mock.MagicMock()), \
+            mock.patch.object(client_main, "_monitor_container", mock.MagicMock()), \
+            mock.patch("asyncio.create_task"), \
+            mock.patch.dict(client_main._statuses, {}, clear=True), \
+            mock.patch.dict(client_main._containers, {}, clear=True), \
+            mock.patch.dict(client_main._logs, {}, clear=True):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post(
+                    "/deployments/start",
+                    json={
+                        "model_name": "org/model",
+                        "port": 38478,
+                        "gpu_memory_fraction": 0.5,
+                        "vllm_version": "0.9.1",
+                        "skip_resource_check": True,
+                        "engine_args": {"chat_template": template, "max_model_len": 4096},
+                        "extra_args": ["--seed", "1"],
+                    },
+                )
+            # The directory now exists, so _volumes() mounts it for the container.
+            volumes = client_main._volumes()
+        assert resp.status_code == 200
+        command = run.call_args.args[1]
+        i = command.index("--chat-template")
+        container_path = command[i + 1]
+        assert container_path.startswith("/chat-templates/")
+        # Template text itself never appears on the command line.
+        assert template not in command
+        # Free-text extra args still come last (and so win on conflict).
+        assert command[-2:] == ["--seed", "1"]
+        host_file = templates / container_path.rsplit("/", 1)[1]
+        assert host_file.read_text() == template
+        assert volumes[str(templates)] == {"bind": "/chat-templates", "mode": "ro"}
+
+    @pytest.mark.anyio
+    async def test_bad_template_rejected_before_pull(self, logs_dir, tmp_path):
+        ensure = mock.MagicMock()
+        with mock.patch.object(client_main, "_CHAT_TEMPLATES_DIR", tmp_path / "t"), \
+            mock.patch.object(client_main, "_ensure_image", ensure), \
+            mock.patch.dict(client_main._statuses, {}, clear=True), \
+            mock.patch.dict(client_main._containers, {}, clear=True):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post(
+                    "/deployments/start",
+                    json={
+                        "model_name": "org/model",
+                        "port": 38479,
+                        "gpu_memory_fraction": 0.5,
+                        "skip_resource_check": True,
+                        "engine_args": {"chat_template": 42},
+                    },
+                )
+        assert resp.status_code == 400
+        ensure.assert_not_called()
+        assert "org/model:38479" not in client_main._statuses
+
+
 # ---------------------------------------------------------------------------
 # Persistent deployment logs
 # ---------------------------------------------------------------------------

@@ -120,6 +120,7 @@ _SLEEPER_RSS_MIN_MB = 1024
 
 _CLIENT_ROOT = Path(os.path.expanduser(settings.vllm_client_root)).resolve()
 _PACKAGES_DIR = _CLIENT_ROOT / ".packages"
+_CHAT_TEMPLATES_DIR = _CLIENT_ROOT / ".chat-templates"
 # Managed local models (uploaded through the host or pulled from a URL).
 # Always part of the allowed model dirs and mounted into vLLM containers.
 _MODELS_DIR = _CLIENT_ROOT / ".models"
@@ -169,6 +170,14 @@ _LABEL_DERIVED = "aquila.derived"
 # Where the uploaded packages dir is mounted inside every vLLM container, so
 # uploaded plugin (.py) files referenced in extra_args remain accessible.
 _CONTAINER_PACKAGES_MOUNT = "/packages"
+
+# Chat templates (engine_args["chat_template"]) are written on the host under
+# _CHAT_TEMPLATES_DIR, named by content hash, and this dir is mounted read-only
+# here in every vLLM container so --chat-template can point at the file.
+_CONTAINER_CHAT_TEMPLATES_MOUNT = "/chat-templates"
+# Real chat templates are a few KB; the text also rides in the launch-manifest
+# label, so keep it bounded.
+_CHAT_TEMPLATE_MAX_BYTES = 128 * 1024
 
 _LOCAL_IMAGE_REPO = "aquila/local"
 
@@ -631,6 +640,42 @@ def _engine_args_to_cli(engine_args: dict[str, object] | None) -> list[str]:
         else:
             tokens.extend([flag, str(value)])
     return tokens
+
+
+def _chat_template_args(engine_args: dict[str, object] | None) -> list[str]:
+    """Write engine_args["chat_template"] to the host and return its CLI flag.
+
+    vLLM's --chat-template takes a path, but the container can't see arbitrary
+    host paths, so the template text is stored under _CHAT_TEMPLATES_DIR
+    (content-addressed, so identical templates share one file) and passed as
+    its in-container path under _CONTAINER_CHAT_TEMPLATES_MOUNT.
+    """
+    template = (engine_args or {}).get("chat_template")
+    if template is None or template == "":
+        return []
+    if not isinstance(template, str):
+        raise HTTPException(
+            status_code=400,
+            detail="chat_template must be the Jinja template text (a string).",
+        )
+    data = template.encode("utf-8")
+    if len(data) > _CHAT_TEMPLATE_MAX_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"chat_template is {len(data)} bytes; the limit is "
+                f"{_CHAT_TEMPLATE_MAX_BYTES} bytes."
+            ),
+        )
+    filename = f"{hashlib.sha256(data).hexdigest()[:16]}.jinja"
+    target = _CHAT_TEMPLATES_DIR / filename
+    if not target.exists():
+        _CHAT_TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+        # Write then rename so a concurrent launch never reads a partial file.
+        tmp = target.with_suffix(f".tmp-{os.getpid()}")
+        tmp.write_bytes(data)
+        tmp.replace(target)
+    return ["--chat-template", f"{_CONTAINER_CHAT_TEMPLATES_MOUNT}/{filename}"]
 
 
 # ---------------------------------------------------------------------------
@@ -1723,6 +1768,11 @@ def _volumes(compile_cache_dir: Path | None = None) -> dict[str, dict[str, str]]
     volumes[str(hf_cache)] = {"bind": "/root/.cache/huggingface", "mode": "rw"}
     if _PACKAGES_DIR.exists():
         volumes[str(_PACKAGES_DIR)] = {"bind": _CONTAINER_PACKAGES_MOUNT, "mode": "ro"}
+    if _CHAT_TEMPLATES_DIR.exists():
+        volumes[str(_CHAT_TEMPLATES_DIR)] = {
+            "bind": _CONTAINER_CHAT_TEMPLATES_MOUNT,
+            "mode": "ro",
+        }
     # Allowed model dirs mount read-only at the SAME path inside the
     # container, so local model / LoRA paths need no rewriting.
     for model_dir in _allowed_model_dirs():
@@ -1827,6 +1877,9 @@ async def start_deployment(payload: StartRequest) -> dict[str, object]:
         _validate_host_path(payload.model_name)
     # Validate LoRA specs up front (fails fast, before any image pull).
     lora_args = _lora_args_to_cli(payload.lora_modules)
+    # Same for the chat template; this also writes it where the container
+    # will see it.
+    chat_template_args = _chat_template_args(payload.engine_args)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1999,6 +2052,7 @@ async def start_deployment(payload: StartRequest) -> dict[str, object]:
         if payload.tensor_parallel_size:
             command.extend(["--tensor-parallel-size", str(payload.tensor_parallel_size)])
         command.extend(_engine_args_to_cli(payload.engine_args))
+        command.extend(chat_template_args)
         command.extend(lora_args)
         if payload.extra_args:
             command.extend(_rewrite_paths_for_container(payload.extra_args))
