@@ -79,7 +79,7 @@ Prefix: `/api/deployments`
 | `extra_args` | `string[]` | Additional CLI arguments passed to the vLLM server. |
 | `env_vars` | `object[]` | Environment variables injected into the container (`{key, value}`). |
 | `vllm_version` | `string` | vLLM Docker image tag to use; omit for latest stable. |
-| `engine_args` | `object` | Structured vLLM engine flags (`max_model_len`, `dtype`, `quantization`, etc.). |
+| `engine_args` | `object` | Structured vLLM engine flags (`max_model_len`, `dtype`, `quantization`, etc.). `chat_template` takes the Jinja template text, which the node writes to a file and passes as `--chat-template`. |
 | `lora_modules` | `object[]` | LoRA adapters served alongside the base model (`{name, path}`). |
 | `max_failed_restarts` | `int` | Crash-loop restart threshold; omit to use the cluster default. |
 | `owner` | `string` | User or team launching this deployment (required). |

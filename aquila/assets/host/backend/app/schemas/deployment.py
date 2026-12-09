@@ -18,7 +18,7 @@ class DeploymentBase(BaseModel):
     container_runtime: str | None = Field(None, description="Container runtime for this deployment (docker/podman); auto-resolved if omitted.")
     extra_packages: list[str] | None = Field(None, description="Additional OS packages to install in the container.")
     # Structured vLLM engine flags (max_model_len, dtype, quantization, ...).
-    engine_args: dict[str, object] | None = Field(None, description="Structured vLLM engine flags (max_model_len, dtype, quantization, etc.).")
+    engine_args: dict[str, object] | None = Field(None, description="Structured vLLM engine flags (max_model_len, dtype, quantization, etc.). chat_template takes the Jinja template text; the node writes it to a file and passes --chat-template.")
     # LoRA adapters served alongside the base model: [{name, path}].
     lora_modules: list[dict[str, str]] | None = Field(None, description="LoRA adapters served alongside the base model; each entry has name and path.")
     # Per-deployment crash-loop threshold; None uses the client default.

@@ -71,11 +71,16 @@ The **Engine Options** section of the form exposes the most common vLLM flags as
 | Trust remote code | `--trust-remote-code` |
 | Revision | `--revision` (pin an exact HF revision/commit) |
 | Seed | `--seed` (fix the sampling seed) |
+| Chat template | `--chat-template` (see [Chat templates](#chat-templates)) |
 
 These are stored structured in the database (and in [manifests](#reproducibility-manifests)), so they survive save/load and redeploy. Anything not covered here can still go into **Extra Args**, which is appended last and therefore wins on conflicts.
 
 !!! tip "Reproducibility"
     For experiments you intend to cite or rerun, set **Revision** and **Seed**. Together with the pinned vLLM version they make a deployment reproducible; the exact image digest is also recorded automatically.
+
+### Chat templates
+
+Instruction-tuned checkpoints that ship without a chat template in their tokenizer config can't serve `/v1/chat/completions` on recent vLLM versions. Paste the Jinja template into **Chat template**, or use **Load file** to read a local `.jinja` file into the field. The template is stored with the deployment's engine args (`engine_args.chat_template`). At launch the node agent writes it to `~/.vllm-client/.chat-templates/<hash>.jinja` (named by content hash), mounts that directory read-only at `/chat-templates` in the container, and passes `--chat-template /chat-templates/<hash>.jinja`. Templates are limited to 128 KB.
 
 ## Local checkpoints
 
